@@ -45,8 +45,8 @@ rl:
   # train_metrics.jsonl keeps appending (records past the checkpoint step are dropped; backup kept).
   resume_from: null
 
-  judge_model: "Qwen/Qwen2.5-7B-Instruct"   # in-process judge; swap/fine-tune later
-  judge_load_in_4bit: true                  # 4-bit keeps the judge small (~5GB)
+  judge_model: "Qwen/Qwen2.5-32B-Instruct"  # in-process judge (better JSON adherence + reasoning than 7B)
+  judge_load_in_4bit: true                  # 4-bit keeps the judge manageable (~18GB for 32B)
   judge_device: "cuda:1"                    # judge on the 2nd GPU, off the policy's card
 
   # Node merging: semantic (embedding cosine) so states phrased differently still merge.
