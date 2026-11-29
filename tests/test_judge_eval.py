@@ -6,6 +6,7 @@ import pytest
 
 from scripts import eval_judge
 from src.judge import judge_eval as je
+from src.judge.step_judge import _extract_json, parse_step_judgement
 from src.training.rl.types import StepJudgement
 
 REF = "Let x be even.\n\nThen x = 2k for some integer k.\n\nSo x + 1 = 2k + 1 is odd.\n\nHence the claim is true."
@@ -192,3 +193,49 @@ def test_cli_labeled_only(tmp_path):
     out = tmp_path / "o"
     assert eval_judge.main(["--stub", "--labeled-file", str(lf), "--output-dir", str(out)]) == 0
     assert json.loads((out / "metrics.json").read_text())["recall_invalid"] == 1.0
+
+
+
+# ---- step_judge output parsing (LaTeX backslashes / raw control chars) ----
+
+def test_extract_json_strict_valid_json():
+    obj = _extract_json('Here: {"valid": true, "verdict": null} done.')
+    assert obj == {"valid": True, "verdict": None}
+
+
+def test_extract_json_recovers_latex_backslashes():
+    # \in / \mathbb are NOT valid JSON escapes -> strict json.loads rejects the object.
+    raw = ('{"valid": true, "reason": "apply \\in \\mathbb", '
+           '"state_summary": "x \\in \\mathbb{Z}", "is_terminal": false, "verdict": null}')
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(raw)  # premise: this really is invalid JSON
+    obj = _extract_json(raw)
+    assert obj is not None and obj["valid"] is True
+    assert obj["state_summary"] == "x \\in \\mathbb{Z}"
+
+
+def test_parse_judgement_not_parse_error_on_latex():
+    raw = ('{"valid": false, "reason": "not a valid inference", '
+           '"state_summary": "Goal: \\frac{1}{2} \\in \\mathbb{Q}", '
+           '"is_terminal": false, "verdict": null}')
+    j = parse_step_judgement(raw, history=["a"], step="b")
+    assert j.reason == "not a valid inference" and j.valid is False
+
+
+def test_parse_judgement_recovers_raw_newline_in_string():
+    raw = '{"valid": true, "reason": "ok", "state_summary": "line1\nline2", "verdict": null}'
+    j = parse_step_judgement(raw)
+    assert j.valid is True and "line1" in j.state_summary
+
+
+def test_parse_judgement_recovers_truncated_object():
+    # cut mid-string, with and without a trailing LaTeX '}' (\mathbb{Z})
+    for raw in ('{"valid": true, "reason": "ok", "state_summary": "partial \\in \\mathbb',
+                '{"valid": true, "reason": "ok", "state_summary": "partial \\in \\mathbb{Z}'):
+        j = parse_step_judgement(raw)
+        assert j.valid is True, raw
+
+
+def test_parse_judgement_no_json_is_parse_error():
+    j = parse_step_judgement("the model said nothing useful", history=["a"])
+    assert j.valid is False and j.reason == "judge parse error"

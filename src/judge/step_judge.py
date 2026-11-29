@@ -10,11 +10,60 @@ from src.judge.prompts import JUDGE_SYSTEM_PROMPT, build_judge_user_prompt
 from src.training.rl.types import Problem, StepJudgement
 
 
-def _extract_json(raw: str) -> dict[str, Any] | None:
-    text = (raw or "").strip()
-    if not text:
-        return None
+_VALID_ESCAPES = frozenset('"\\/bfnrtu')
+_HEX = frozenset("0123456789abcdefABCDEF")
 
+
+def _repair_json_escapes(text: str) -> str:
+    """Escape stray backslashes / raw control chars that make model JSON invalid.
+
+    The judge embeds LaTeX (\\in, \\mathbb, \\frac, ...) inside string values. A lone
+    backslash is not a valid JSON escape, so strict decoding rejects the whole object and
+    the judgement is silently dropped (see `judgement_from_obj`). This walks the text
+    tracking string state and escapes only the offending characters, leaving valid escapes
+    (\\", \\\\, \\n, \\uXXXX, ...) untouched.
+    """
+    out: list[str] = []
+    in_str = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if not in_str:
+            out.append(ch)
+            if ch == '"':
+                in_str = True
+            i += 1
+            continue
+        if ch == "\\":
+            nxt = text[i + 1] if i + 1 < n else ""
+            valid_u = nxt == "u" and all(c in _HEX for c in text[i + 2 : i + 6])
+            if nxt in _VALID_ESCAPES and (nxt != "u" or valid_u):
+                out.append(ch)
+                out.append(nxt)
+                i += 2
+                continue
+            out.append("\\\\")  # escape the stray backslash
+            i += 1
+            continue
+        if ch == '"':
+            in_str = False
+            out.append(ch)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 0x20:
+            out.append("\\u%04x" % ord(ch))
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _decode_first_object(text: str) -> dict[str, Any] | None:
     dec = json.JSONDecoder()
     for i, ch in enumerate(text):
         if ch != "{":
@@ -24,6 +73,32 @@ def _extract_json(raw: str) -> dict[str, Any] | None:
         except json.JSONDecodeError:
             continue
         if isinstance(obj, dict):
+            return obj
+    return None
+
+
+def _extract_json(raw: str) -> dict[str, Any] | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+
+    obj = _decode_first_object(text)
+    if obj is not None:
+        return obj
+
+    # Strict decode failed — almost always an unescaped LaTeX backslash inside a string
+    # value (e.g. "\in", "\mathbb"). Repair the outermost {...} span and retry.
+    start = text.find("{")
+    if start == -1:
+        return None
+    end = text.rfind("}")
+    span = text[start : end + 1] if end > start else text[start:]
+    base = _repair_json_escapes(span)
+    # Also try closing a truncated object (dropped trailing quote / brace).
+    trimmed = base.rstrip().rstrip(",")
+    for cand in (base, trimmed + "}", base + '"}'):
+        obj = _decode_first_object(cand)
+        if obj is not None:
             return obj
     return None
 
