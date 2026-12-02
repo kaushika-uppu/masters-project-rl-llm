@@ -191,6 +191,10 @@ class GRPOTreeTrainer:
                 raise ValueError("ref_adapter requires a model")
             if self._policy_adapter == ref_adapter:
                 raise ValueError(f"policy adapter and ref adapter share the name {ref_adapter!r}")
+            # Loading the frozen 'ref' adapter (PEFT load_adapter) can leave the POLICY adapter
+            # frozen (see _setup_kl_reference); re-activate it before snapshotting so its params
+            # require grad.
+            model.set_adapter(self._policy_adapter)
             # Snapshot the policy's trainable params once (ref adapter excluded by name). Every
             # time we switch adapters we re-assert exactly this set, because PEFT's set_adapter
             # flips requires_grad for adapter params.
@@ -458,7 +462,11 @@ class GRPOTreeTrainer:
                                          self.ref_adapter))
         self._params = [p for n, p in named if n in keep]
         if not self._params:
-            raise RuntimeError("no trainable parameters for the optimizer")
+            raise RuntimeError(
+                "no trainable parameters for the optimizer "
+                f"(policy adapter={self._policy_adapter!r}, ref adapter={self.ref_adapter!r}); "
+                "the policy adapter is frozen — did loading the KL reference freeze it?"
+            )
         if self.ref_adapter is not None:
             leaked = [n for n, p in named if p.requires_grad and n not in keep]
             if leaked:
@@ -1089,7 +1097,13 @@ def _setup_kl_reference(model, rl_cfg: dict, model_config: Optional[dict]):
         return None, None
     print(f"[grpo_tree] KL reference = frozen adapter '{REF_ADAPTER_NAME}' loaded from {path} "
           f"onto the policy (shared base weights; ref_mode=adapter)", flush=True)
+    # PEFT load_adapter() -> add_adapter() internally calls set_adapter(active_adapters,
+    # inference_mode=<new adapter's>), which flips the POLICY adapter's params to
+    # requires_grad=False. Re-activate the policy adapter afterwards so its params stay
+    # trainable (otherwise the optimizer gets zero params and _ensure_opt raises).
+    policy_adapter = first_adapter_name(getattr(model, "active_adapter", None))
     model.load_adapter(path, adapter_name=REF_ADAPTER_NAME, is_trainable=False)
+    model.set_adapter(policy_adapter)
     return None, REF_ADAPTER_NAME
 
 

@@ -217,6 +217,55 @@ def test_first_adapter_name():
     assert first_adapter_name(None) == "default"
 
 
+def test_setup_kl_reference_keeps_policy_adapter_trainable(tmp_path):
+    """Regression: loading the frozen KL 'ref' adapter must not freeze the policy adapter.
+
+    PEFT load_adapter() -> add_adapter() runs set_adapter(active, inference_mode=True), which
+    flipped the policy adapter's requires_grad to False and left the optimizer with zero params
+    ('no trainable parameters for the optimizer'). _setup_kl_reference must re-activate the
+    policy adapter afterwards."""
+    from src.training.rl.grpo_tree import _setup_kl_reference
+    from src.training.rl.train_utils import REF_ADAPTER_NAME, is_adapter_param
+
+    class _Param:
+        def __init__(self, rg): self.requires_grad = rg
+        def requires_grad_(self, v): self.requires_grad = bool(v); return self
+
+    class _FakePeft:
+        """Mimics peft 0.19.1: load_adapter freezes the currently-active adapter."""
+        def __init__(self):
+            self.peft_config = {"default": object()}
+            self.active_adapter = "default"
+            self.params = {
+                "m.q_proj.lora_A.default.weight": _Param(True),
+                "m.q_proj.lora_B.default.weight": _Param(True),
+                "m.q_proj.base_layer.weight": _Param(False),
+            }
+        def named_parameters(self): return list(self.params.items())
+        def _apply(self, name, inference_mode):
+            for n, p in self.params.items():
+                if is_adapter_param(n, name):
+                    p.requires_grad_(not inference_mode)
+        def set_adapter(self, name, inference_mode=False):
+            self.active_adapter = name
+            self._apply(name, inference_mode)
+        def load_adapter(self, path, adapter_name="default", is_trainable=False):
+            self._apply(self.active_adapter, inference_mode=not is_trainable)  # the bug
+            self.params[f"m.q_proj.lora_A.{adapter_name}.weight"] = _Param(False)
+            self.params[f"m.q_proj.lora_B.{adapter_name}.weight"] = _Param(False)
+
+    (tmp_path / "adapter_config.json").write_text("{}")
+    model = _FakePeft()
+    ref_model, ref_adapter = _setup_kl_reference(
+        model, {"ref_mode": "adapter"}, {"from_checkpoint": str(tmp_path)}
+    )
+    assert ref_model is None and ref_adapter == REF_ADAPTER_NAME
+    keep = trainable_param_names(
+        [(n, p.requires_grad) for n, p in model.named_parameters()], REF_ADAPTER_NAME
+    )
+    assert keep == ["m.q_proj.lora_A.default.weight", "m.q_proj.lora_B.default.weight"]
+
+
 def test_cuda_indices_and_peak_mem_format():
     assert cuda_indices("cuda:1", "cuda", "cpu", None, "cuda:1", 2) == [0, 1, 2]
     assert cuda_indices("cpu") == []
